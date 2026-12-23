@@ -1,0 +1,55 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Measure memory while running
+        shell: pwsh
+        run: |
+          $game = Start-Process target/release/crumworks.exe -PassThru
+          Start-Sleep -Seconds 15
+          $game.Refresh()
+          if ($game.HasExited) { throw "The game closed by itself" }
+          $working = [math]::Round($game.WorkingSet64 / 1MB, 1)
+          $private = [math]::Round($game.PrivateMemorySize64 / 1MB, 1)
+          Stop-Process -Id $game.Id
+          $report = "Memory after 15 s: working set $working MB, private $private MB"
+          Write-Host "::notice::$report"
+          $report >> $env:GITHUB_STEP_SUMMARY
+          if ($working -gt 50 -or $private -gt 50) { throw "Over the 50 MB budget" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crumworks-windows
+          path: target/release/crumworks.exe
+
+      - name: Publish release for a new version
+        if: github.event_name == 'push'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = "v" + (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          gh release view $version *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $version target/release/crumworks.exe --title "Crumworks $version" --generate-notes --target $env:GITHUB_SHA
+            if ($LASTEXITCODE -ne 0) { throw "Release failed" }
+          }
+          exit 0
