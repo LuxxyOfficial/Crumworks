@@ -2,36 +2,52 @@
 
 use std::cell::RefCell;
 use std::f64::consts::TAU;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::time::Instant;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::game::{pretty, Game, BAKERS};
+use crate::game::{duration, pretty, Game, BAKERS, PERKS};
 
 // Layout, in pixels at 100% display scaling.
-const WIDTH: i32 = 760;
-const HEIGHT: i32 = 460;
+const WIDTH: i32 = 1020;
+const HEIGHT: i32 = 560;
 const COOKIE: (i32, i32, i32) = (170, 260, 120); // centre x, centre y, radius
 const SHOP_X: i32 = 340;
-const ROW_Y: i32 = 60;
-const ROW_H: i32 = 64;
+const ROW_Y: i32 = 52;
+const ROW_H: i32 = 54;
 const BUY_W: i32 = 270;
 const BOOST_X: i32 = SHOP_X + BUY_W + 8;
-const BOOST_W: i32 = 130;
+const BOOST_W: i32 = 120;
+const SIDE_X: i32 = BOOST_X + BOOST_W + 24;
+const SIDE_W: i32 = 240;
+const BAKE: (i32, i32) = (52, 96); // top, height
+const PERK_Y: i32 = 180;
+const PERK_H: i32 = 62;
+const EXPORT_Y: i32 = 488;
 
-const AUTOSAVE_SECONDS: u32 = 30;
+const AUTOSAVE_SECONDS: u64 = 30;
+/// A longer gap between ticks than this means the PC was asleep.
+const AWAY_AFTER: u64 = 60;
 
 struct App {
     game: Game,
-    last: Instant,
-    since_save: u32,
+    last: u64,
+    saved: u64,
+    notice: String,
     pressed: bool,
     scale: f64,
+}
+
+/// Things that open a dialog, so must run while the game isn't borrowed.
+enum Ask {
+    SecondBake,
+    Export,
 }
 
 thread_local! {
@@ -42,6 +58,12 @@ fn with_app<T>(f: impl FnOnce(&mut App) -> T) -> Option<T> {
     APP.with(|a| a.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 fn save_path() -> Option<PathBuf> {
     Some(
         PathBuf::from(std::env::var_os("APPDATA")?)
@@ -50,27 +72,151 @@ fn save_path() -> Option<PathBuf> {
     )
 }
 
-fn load() -> Game {
+fn welcome(game: &mut Game, saved: Option<u64>) -> String {
+    let gone = saved.map_or(0, |s| now().saturating_sub(s));
+    let made = game.away(gone);
+    if made < 1.0 {
+        return String::new();
+    }
+    format!(
+        "Away {}: your bakery made {} crumbs",
+        duration(gone),
+        pretty(made)
+    )
+}
+
+fn load() -> (Game, String) {
+    let fresh = (Game::default(), String::new());
     let Some(path) = save_path() else {
-        return Game::default();
+        return fresh;
     };
     let Ok(text) = std::fs::read_to_string(&path) else {
-        return Game::default();
+        return fresh;
     };
-    Game::load_text(&text).unwrap_or_else(|| {
-        // Keep a damaged save around rather than overwriting it.
-        let _ = std::fs::rename(&path, path.with_extension("bad"));
-        Game::default()
-    })
+    match Game::load_text(&text) {
+        Some((mut game, saved)) => {
+            let notice = welcome(&mut game, saved);
+            (game, notice)
+        }
+        None => {
+            // Keep a damaged save around rather than overwriting it.
+            let _ = std::fs::rename(&path, path.with_extension("bad"));
+            (
+                Game::default(),
+                "Your save was damaged. It's kept as save.bad".into(),
+            )
+        }
+    }
+}
+
+fn write_save(path: &Path, game: &Game) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    // Write then rename, so a crash mid-write can't destroy the old file.
+    let temp = path.with_extension("tmp");
+    std::fs::write(&temp, game.save_text(now()))?;
+    std::fs::rename(&temp, path)
 }
 
 fn save(game: &Game) {
-    let Some(path) = save_path() else { return };
-    let Some(dir) = path.parent() else { return };
-    let temp = path.with_extension("tmp");
-    // Write then rename, so a crash mid-write can't destroy the old save.
-    if std::fs::create_dir_all(dir).is_ok() && std::fs::write(&temp, game.save_text()).is_ok() {
-        let _ = std::fs::rename(&temp, &path);
+    if let Some(path) = save_path() {
+        let _ = write_save(&path, game);
+    }
+}
+
+/// Keep a copy before anything that throws progress away.
+fn back_up(game: &Game) {
+    if let Some(path) = save_path() {
+        let _ = write_save(&path.with_extension("bak"), game);
+    }
+}
+
+unsafe fn message_box(hwnd: HWND, text: &str, buttons: u32) -> i32 {
+    MessageBoxW(
+        hwnd,
+        wide(text).as_ptr(),
+        wide("Crumworks").as_ptr(),
+        buttons,
+    )
+}
+
+unsafe fn export(hwnd: HWND) {
+    let Some(game) = with_app(|app| app.game.clone()) else {
+        return;
+    };
+    let documents = std::env::var_os("USERPROFILE")
+        .map(|home| PathBuf::from(home).join("Documents"))
+        .filter(|dir| dir.is_dir());
+    let beside_game = || {
+        std::env::current_exe()
+            .ok()?
+            .parent()
+            .map(Path::to_path_buf)
+    };
+    let Some(dir) = documents.or_else(beside_game) else {
+        return;
+    };
+    let path = dir.join(format!("crumworks-save-{}.txt", now()));
+    let text = match write_save(&path, &game) {
+        Ok(()) => format!(
+            "Exported to:\n{}\n\nDrag it onto this window to import it.",
+            path.display()
+        ),
+        Err(error) => format!("Couldn't export:\n{error}"),
+    };
+    message_box(hwnd, &text, MB_OK);
+}
+
+unsafe fn import(hwnd: HWND, drop: HDROP) {
+    let mut name = [0u16; 1024];
+    let length = DragQueryFileW(drop, 0, name.as_mut_ptr(), name.len() as u32) as usize;
+    DragFinish(drop);
+    let path = PathBuf::from(String::from_utf16_lossy(&name[..length]));
+    // A save is tiny, so don't pull some huge dropped file into memory.
+    let small = std::fs::metadata(&path).is_ok_and(|m| m.len() < 64 * 1024);
+    let loaded = small
+        .then(|| std::fs::read_to_string(&path).ok())
+        .flatten()
+        .and_then(|text| Game::load_text(&text));
+    let Some((mut game, saved)) = loaded else {
+        message_box(
+            hwnd,
+            "That isn't a Crumworks save, or it's damaged.",
+            MB_OK | MB_ICONWARNING,
+        );
+        return;
+    };
+    let question =
+        "Replace your current game with this save?\nThe current one is kept as save.bak.";
+    if message_box(hwnd, question, MB_YESNO | MB_ICONQUESTION) != IDYES {
+        return;
+    }
+    with_app(|app| {
+        back_up(&app.game);
+        app.notice = welcome(&mut game, saved);
+        app.game = game;
+        app.last = now();
+        save(&app.game);
+    });
+    InvalidateRect(hwnd, null(), 0);
+}
+
+unsafe fn second_bake(hwnd: HWND) {
+    let Some(gain) = with_app(|app| app.game.starter_waiting()).filter(|g| *g > 0) else {
+        return;
+    };
+    let question = format!(
+        "Start a second bake?\n\nYou gain {gain} starter (+10% each, forever).\nCrumbs, bakers and upgrades reset. Perks stay."
+    );
+    if message_box(hwnd, &question, MB_YESNO | MB_ICONQUESTION) == IDYES {
+        with_app(|app| {
+            back_up(&app.game);
+            app.game.second_bake();
+            app.notice.clear();
+            save(&app.game);
+        });
+        InvalidateRect(hwnd, null(), 0);
     }
 }
 
@@ -242,8 +388,10 @@ unsafe fn draw(dc: HDC, app: &App) {
         true,
     );
 
-    p.text("BAKERY", SHOP_X, 24, BUY_W, 18, FADED, false);
-    p.text("DOUBLE IT", BOOST_X, 24, BOOST_W, 18, FADED, true);
+    p.text(&app.notice, 0, 536, WIDTH, 17, TEXT, true);
+    p.text("BAKERY", SHOP_X, 18, BUY_W, 18, FADED, false);
+    p.text("DOUBLE IT", BOOST_X, 18, BOOST_W, 18, FADED, true);
+    side_panel(&p, game);
 
     for (i, kind) in BAKERS.iter().enumerate() {
         let y = ROW_Y + ROW_H * i as i32;
@@ -253,13 +401,13 @@ unsafe fn draw(dc: HDC, app: &App) {
             SHOP_X,
             y,
             BUY_W,
-            ROW_H - 8,
+            ROW_H - 6,
             if ready { PANEL_READY } else { PANEL },
         );
         p.text(
             &format!("{}  ×{}", kind.name, game.owned[i]),
             SHOP_X + 12,
-            y + 6,
+            y + 3,
             BUY_W,
             18,
             TEXT,
@@ -268,7 +416,7 @@ unsafe fn draw(dc: HDC, app: &App) {
         p.text(
             &format!("{} crumbs", pretty(cost)),
             SHOP_X + 12,
-            y + 31,
+            y + 25,
             BUY_W,
             15,
             if ready { TEXT } else { FADED },
@@ -281,7 +429,7 @@ unsafe fn draw(dc: HDC, app: &App) {
     p.text(
         &format!("Floury Fingers  ·  level {}", game.finger),
         SHOP_X + 12,
-        y + 16,
+        y + 12,
         BUY_W,
         18,
         TEXT,
@@ -290,21 +438,95 @@ unsafe fn draw(dc: HDC, app: &App) {
     boost_button(&p, game, y, game.finger_cost());
 }
 
+unsafe fn side_panel(p: &Painter, game: &Game) {
+    p.text("SECOND BAKE", SIDE_X, 18, SIDE_W, 18, FADED, false);
+    let waiting = game.starter_waiting();
+    let (top, height) = BAKE;
+    p.fill(
+        SIDE_X,
+        top,
+        SIDE_W,
+        height,
+        if waiting > 0 { PANEL_READY } else { PANEL },
+    );
+    let title = if waiting > 0 {
+        format!("Bake again: +{waiting} starter")
+    } else {
+        "Not ready yet".into()
+    };
+    p.text(&title, SIDE_X + 12, top + 8, SIDE_W, 18, TEXT, false);
+    let next = (game.next_starter_at() - game.lifetime).max(0.0).ceil();
+    p.text(
+        &format!("Next starter in {}", pretty(next)),
+        SIDE_X + 12,
+        top + 38,
+        SIDE_W,
+        14,
+        FADED,
+        false,
+    );
+    let have = format!(
+        "Starter {}  ·  {} to spend",
+        game.starter,
+        game.starter_free()
+    );
+    p.text(&have, SIDE_X + 12, top + 62, SIDE_W, 14, FADED, false);
+
+    for (i, perk) in PERKS.iter().enumerate() {
+        let y = PERK_Y + PERK_H * i as i32;
+        let ready = !game.perks[i] && game.starter_free() >= perk.cost;
+        p.fill(
+            SIDE_X,
+            y,
+            SIDE_W,
+            PERK_H - 6,
+            if ready { PANEL_READY } else { PANEL },
+        );
+        let price = if game.perks[i] {
+            "owned".into()
+        } else {
+            format!("{} starter", perk.cost)
+        };
+        p.text(
+            &format!("{}  ·  {price}", perk.name),
+            SIDE_X + 12,
+            y + 5,
+            SIDE_W,
+            16,
+            TEXT,
+            false,
+        );
+        p.text(perk.about, SIDE_X + 12, y + 30, SIDE_W, 14, FADED, false);
+    }
+
+    p.fill(SIDE_X, EXPORT_Y - 36, SIDE_W, 30, PANEL);
+    p.text("Export save", SIDE_X, EXPORT_Y - 31, SIDE_W, 15, TEXT, true);
+    p.text(
+        "Drop a save file here to import",
+        SIDE_X,
+        EXPORT_Y + 2,
+        SIDE_W,
+        13,
+        FADED,
+        true,
+    );
+}
+
 unsafe fn boost_button(p: &Painter, game: &Game, y: i32, cost: Option<f64>) {
     let ready = cost.is_some_and(|c| game.crumbs >= c);
     p.fill(
         BOOST_X,
         y,
         BOOST_W,
-        ROW_H - 8,
+        ROW_H - 6,
         if ready { PANEL_READY } else { PANEL },
     );
-    p.text("×2", BOOST_X, y + 6, BOOST_W, 18, TEXT, true);
+    p.text("×2", BOOST_X, y + 3, BOOST_W, 18, TEXT, true);
     let label = cost.map_or_else(|| "maxed".into(), pretty);
     p.text(
         &label,
         BOOST_X,
-        y + 31,
+        y + 25,
         BOOST_W,
         15,
         if ready { TEXT } else { FADED },
@@ -313,15 +535,31 @@ unsafe fn boost_button(p: &Painter, game: &Game, y: i32, cost: Option<f64>) {
 }
 
 /// Handle a click at a position given in unscaled pixels.
-fn click_at(app: &mut App, x: i32, y: i32) {
+fn click_at(app: &mut App, x: i32, y: i32) -> Option<Ask> {
     let (cx, cy, r) = COOKIE;
     if (x - cx).pow(2) + (y - cy).pow(2) <= r * r {
         app.game.click();
         app.pressed = true;
-        return;
+        app.notice.clear();
+        return None;
     }
-    if y < ROW_Y || (y - ROW_Y) % ROW_H >= ROW_H - 8 {
-        return;
+    if (SIDE_X..SIDE_X + SIDE_W).contains(&x) {
+        if (BAKE.0..BAKE.0 + BAKE.1).contains(&y) {
+            return Some(Ask::SecondBake);
+        }
+        if (EXPORT_Y - 36..EXPORT_Y - 6).contains(&y) {
+            return Some(Ask::Export);
+        }
+        if y >= PERK_Y && (y - PERK_Y) % PERK_H < PERK_H - 6 {
+            let perk = ((y - PERK_Y) / PERK_H) as usize;
+            if perk < PERKS.len() {
+                app.game.buy_perk(perk);
+            }
+        }
+        return None;
+    }
+    if y < ROW_Y || (y - ROW_Y) % ROW_H >= ROW_H - 6 {
+        return None;
     }
     let row = ((y - ROW_Y) / ROW_H) as usize;
     if (SHOP_X..SHOP_X + BUY_W).contains(&x) && row < BAKERS.len() {
@@ -333,6 +571,7 @@ fn click_at(app: &mut App, x: i32, y: i32) {
             app.game.buy_finger();
         }
     }
+    None
 }
 
 /// Draw off screen, then copy across, so nothing flickers. The buffer is
@@ -365,8 +604,13 @@ unsafe extern "system" fn on_message(
         WM_LBUTTONDOWN => {
             let x = f64::from((lparam & 0xffff) as i16);
             let y = f64::from(((lparam >> 16) & 0xffff) as i16);
-            with_app(|app| click_at(app, (x / app.scale) as i32, (y / app.scale) as i32));
+            let ask = with_app(|app| click_at(app, (x / app.scale) as i32, (y / app.scale) as i32));
             InvalidateRect(hwnd, null(), 0);
+            match ask.flatten() {
+                Some(Ask::SecondBake) => second_bake(hwnd),
+                Some(Ask::Export) => export(hwnd),
+                None => {}
+            }
         }
         WM_LBUTTONUP => {
             if with_app(|app| std::mem::replace(&mut app.pressed, false)) == Some(true) {
@@ -375,13 +619,16 @@ unsafe extern "system" fn on_message(
         }
         WM_TIMER => {
             let changed = with_app(|app| {
-                let now = Instant::now();
-                app.game
-                    .tick(now.duration_since(app.last).as_secs_f64().min(60.0));
-                app.last = now;
-                app.since_save += 1;
-                if app.since_save >= AUTOSAVE_SECONDS {
-                    app.since_save = 0;
+                let time = now();
+                let gap = time.saturating_sub(app.last);
+                app.last = time;
+                if gap > AWAY_AFTER {
+                    app.notice = welcome(&mut app.game, Some(time - gap));
+                } else {
+                    app.game.tick(gap as f64);
+                }
+                if time.abs_diff(app.saved) >= AUTOSAVE_SECONDS {
+                    app.saved = time;
                     save(&app.game);
                 }
                 app.game.per_second() > 0.0
@@ -391,6 +638,7 @@ unsafe extern "system" fn on_message(
                 InvalidateRect(hwnd, null(), 0);
             }
         }
+        WM_DROPFILES => import(hwnd, wparam as HDROP),
         WM_CLOSE | WM_ENDSESSION => {
             with_app(|app| save(&app.game));
             if message == WM_CLOSE {
@@ -412,18 +660,27 @@ pub fn run() {
         let scale = f64::from(GetDeviceCaps(screen, LOGPIXELSX as i32).max(96)) / 96.0;
         ReleaseDC(null_mut(), screen);
 
+        let instance = GetModuleHandleW(null());
+        let class = wide("Crumworks");
+        // Two copies would overwrite each other's save, so show the first one.
+        let other = FindWindowW(class.as_ptr(), null());
+        if !other.is_null() {
+            ShowWindow(other, SW_RESTORE);
+            SetForegroundWindow(other);
+            return;
+        }
+
+        let (game, notice) = load();
         APP.with(|a| {
             *a.borrow_mut() = Some(App {
-                game: load(),
-                last: Instant::now(),
-                since_save: 0,
+                game,
+                last: now(),
+                saved: now(),
+                notice,
                 pressed: false,
                 scale,
             })
         });
-
-        let instance = GetModuleHandleW(null());
-        let class = wide("Crumworks");
         let mut wc: WNDCLASSW = std::mem::zeroed();
         wc.lpfnWndProc = Some(on_message);
         wc.hInstance = instance;
@@ -457,6 +714,7 @@ pub fn run() {
         if hwnd.is_null() {
             return;
         }
+        DragAcceptFiles(hwnd, 1);
         ShowWindow(hwnd, SW_SHOW);
         SetTimer(hwnd, 1, 1000, None);
 
