@@ -1,6 +1,6 @@
 [package]
 name = "crumworks"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 description = "A tiny, super-optimised cookie clicker for Windows"
@@ -9,7 +9,11 @@ description = "A tiny, super-optimised cookie clicker for Windows"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Media",
+    "Win32_Media_Audio",
+    "Win32_Security",
     "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

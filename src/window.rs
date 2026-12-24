@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::f64::consts::TAU;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::sync::mpsc::Sender;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -12,7 +13,9 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use crate::audio::{self, Command};
 use crate::game::{duration, pretty, Game, BAKERS, PERKS};
+use crate::synth::Effect;
 
 // Layout, in pixels at 100% display scaling.
 const WIDTH: i32 = 1020;
@@ -30,6 +33,8 @@ const BAKE: (i32, i32) = (52, 96); // top, height
 const PERK_Y: i32 = 180;
 const PERK_H: i32 = 62;
 const EXPORT_Y: i32 = 488;
+const TOGGLE_Y: i32 = 514;
+const TOGGLE_H: i32 = 30;
 
 const AUTOSAVE_SECONDS: u64 = 30;
 /// A longer gap between ticks than this means the PC was asleep.
@@ -42,6 +47,17 @@ struct App {
     notice: String,
     pressed: bool,
     scale: f64,
+    audio: Sender<Command>,
+    effects: bool,
+    music: bool,
+}
+
+impl App {
+    fn play(&self, effect: Effect) {
+        if self.effects {
+            let _ = self.audio.send(Command::Play(effect));
+        }
+    }
 }
 
 /// Things that open a dialog, so must run while the game isn't borrowed.
@@ -123,6 +139,25 @@ fn save(game: &Game) {
     if let Some(path) = save_path() {
         let _ = write_save(&path, game);
     }
+}
+
+/// Sound choices live outside the save, so importing a save leaves them alone.
+fn load_sound() -> (bool, bool) {
+    let text = save_path()
+        .and_then(|p| std::fs::read_to_string(p.with_file_name("settings.txt")).ok())
+        .unwrap_or_default();
+    let on = |key: &str| !text.lines().any(|l| l.trim() == key);
+    (on("effects=off"), on("music=off"))
+}
+
+fn save_sound(effects: bool, music: bool) {
+    let Some(path) = save_path() else { return };
+    let word = |on: bool| if on { "on" } else { "off" };
+    let text = format!("effects={}\nmusic={}\n", word(effects), word(music));
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path.with_file_name("settings.txt"), text);
 }
 
 /// Keep a copy before anything that throws progress away.
@@ -213,6 +248,7 @@ unsafe fn second_bake(hwnd: HWND) {
         with_app(|app| {
             back_up(&app.game);
             app.game.second_bake();
+            app.play(Effect::SecondBake);
             app.notice.clear();
             save(&app.game);
         });
@@ -392,6 +428,23 @@ unsafe fn draw(dc: HDC, app: &App) {
     p.text("BAKERY", SHOP_X, 18, BUY_W, 18, FADED, false);
     p.text("DOUBLE IT", BOOST_X, 18, BOOST_W, 18, FADED, true);
     side_panel(&p, game);
+    let half = SIDE_W / 2 - 4;
+    for (x, name, on) in [
+        (SIDE_X, "Sounds", app.effects),
+        (SIDE_X + half + 8, "Music", app.music),
+    ] {
+        p.fill(x, TOGGLE_Y, half, TOGGLE_H, PANEL);
+        let label = format!("{name}: {}", if on { "on" } else { "off" });
+        p.text(
+            &label,
+            x,
+            TOGGLE_Y + 5,
+            half,
+            15,
+            if on { TEXT } else { FADED },
+            true,
+        );
+    }
 
     for (i, kind) in BAKERS.iter().enumerate() {
         let y = ROW_Y + ROW_H * i as i32;
@@ -544,6 +597,15 @@ fn click_at(app: &mut App, x: i32, y: i32) -> Option<Ask> {
         return None;
     }
     if (SIDE_X..SIDE_X + SIDE_W).contains(&x) {
+        if (TOGGLE_Y..TOGGLE_Y + TOGGLE_H).contains(&y) {
+            if x < SIDE_X + SIDE_W / 2 {
+                app.effects = !app.effects;
+            } else {
+                app.music = !app.music;
+                let _ = app.audio.send(Command::Music(app.music));
+            }
+            save_sound(app.effects, app.music);
+        }
         if (BAKE.0..BAKE.0 + BAKE.1).contains(&y) {
             return Some(Ask::SecondBake);
         }
@@ -604,7 +666,20 @@ unsafe extern "system" fn on_message(
         WM_LBUTTONDOWN => {
             let x = f64::from((lparam & 0xffff) as i16);
             let y = f64::from(((lparam >> 16) & 0xffff) as i16);
-            let ask = with_app(|app| click_at(app, (x / app.scale) as i32, (y / app.scale) as i32));
+            let ask = with_app(|app| {
+                let before = app.game.clone();
+                let (x, y) = ((x / app.scale) as i32, (y / app.scale) as i32);
+                let ask = click_at(app, x, y);
+                // Work out which sound, if any, that click deserves.
+                if app.pressed {
+                    app.play(Effect::Click);
+                } else if app.game.owned != before.owned {
+                    app.play(Effect::Buy);
+                } else if app.game != before {
+                    app.play(Effect::Upgrade);
+                }
+                ask
+            });
             InvalidateRect(hwnd, null(), 0);
             match ask.flatten() {
                 Some(Ask::SecondBake) => second_bake(hwnd),
@@ -671,6 +746,11 @@ pub fn run() {
         }
 
         let (game, notice) = load();
+        let (effects, music) = load_sound();
+        let audio = audio::start();
+        if music {
+            let _ = audio.send(Command::Music(true));
+        }
         APP.with(|a| {
             *a.borrow_mut() = Some(App {
                 game,
@@ -679,6 +759,9 @@ pub fn run() {
                 notice,
                 pressed: false,
                 scale,
+                audio,
+                effects,
+                music,
             })
         });
         let mut wc: WNDCLASSW = std::mem::zeroed();
